@@ -19,7 +19,7 @@
 
 // ================= CONFIGURACIÓN =================
 #define ESTACION_NUMERO 1
-#define FIRMWARE_VERSION "2.81"  //Se agrego el calculo del recorrido del viento
+#define FIRMWARE_VERSION "2.82"  //Se agrego el caso en el que se envia que hubo mas de una hora de insolacion en el periodo de 1 hora
 // ─── OTA diaria desde GitHub ─────────────────────────────────
 // Archivo JSON con el formato: {"version":"2.5","url":"https://.../firmware.bin"}
 #define OTA_VERSION_URL "https://raw.githubusercontent.com/electronicavultur-maker/Estacion-Meteorologica/main/firmware_version.json"
@@ -431,6 +431,8 @@ void SDloop() {
     M.punto_rocio_c = calcularPuntoRocio(M.temp_aire_prom_c, M.humedad_rel_prom);
 
     M.insolacion_horas = M.insolacion_horas / 60;
+
+    if (M.insolacion_horas > 1) M.insolacion_horas = 1;
 
     if (A.muestras > 0) {
       M.viento_vel_prom_ms = A.sumaVelocidad / A.muestras;
