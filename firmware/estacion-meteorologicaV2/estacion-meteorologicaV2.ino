@@ -18,8 +18,11 @@
 #include <time.h>
 
 // ================= CONFIGURACIÓN =================
+#ifndef ESTACION_NUMERO
 #define ESTACION_NUMERO 1
-#define FIRMWARE_VERSION "2.82"  //Se agrego el caso en el que se envia que hubo mas de una hora de insolacion en el periodo de 1 hora
+#endif
+
+#define FIRMWARE_VERSION "2.83"  //Se agrego la verificacion de API key al iniciar y por Bluetooth (comando "verificar")
 // ─── OTA diaria desde GitHub ─────────────────────────────────
 // Archivo JSON con el formato: {"version":"2.5","url":"https://.../firmware.bin"}
 #define OTA_VERSION_URL "https://raw.githubusercontent.com/electronicavultur-maker/Estacion-Meteorologica/main/firmware_version.json"
@@ -83,6 +86,11 @@ bool STARTUP_OK = 1;
 float ultimaHumedad = NAN;
 
 volatile bool otaManualSolicitada = false;
+
+// ─── Verificacion de API key ─────────────────────────────────
+volatile bool verificarApiSolicitado = false;  // comando Bluetooth "verificar" (lo ejecuta loop())
+bool verificacionApiPendiente = true;          // verificacion de arranque: se hace apenas haya WiFi
+const unsigned long HTTP_VERIFY_TIMEOUT_MS = 10000;
 
 // ================= CONSTANTES =================
 
@@ -260,6 +268,9 @@ void actualizarSensores(AcumuladosSensores &S);
 void actualizarAnemometro(AcumuladosAnemometro &A);
 bool asegurarWiFi();
 void configurarAPI();
+void setEstadoLEDs(bool ok, bool indef, bool err);
+String obtenerBaseUrlAPI();
+bool verificarApiKey();
 bool tMedidas(int conf, DateTime now);
 bool sincronizarRTCconNTP();
 bool ajustarRTCManual(String fechaHora);
@@ -391,7 +402,18 @@ void loop() {
     regLoop();
   }
 
-  asegurarWiFi();
+  bool wifiOk = asegurarWiFi();
+
+  // Verificacion de API key: manual por Bluetooth ("verificar") o la de arranque (apenas haya WiFi)
+  if (verificarApiSolicitado) {
+    verificarApiSolicitado = false;
+    if (wifiOk) verificacionApiPendiente = false;  // la manual reemplaza a la de arranque
+    verificarApiKey();
+  } else if (wifiOk && verificacionApiPendiente) {
+    verificacionApiPendiente = false;
+    verificarApiKey();
+  }
+
   if (otaManualSolicitada) {
     otaManualSolicitada = false;
     if (WiFi.status() == WL_CONNECTED) {
@@ -649,6 +671,111 @@ bool asegurarWiFi() {
   }
 
   // 3. Si no hay conexión (o el intento acaba de iniciarse en segundo plano), devuelve false
+  return false;
+}
+
+// ================= VERIFICACION DE API KEY =================
+void setEstadoLEDs(bool ok, bool indef, bool err) {
+  digitalWrite(Ok, ok ? HIGH : LOW);
+  digitalWrite(Indef, indef ? HIGH : LOW);
+  digitalWrite(Error, err ? HIGH : LOW);
+}
+
+// Servidor base tomado de la URL de la API configurada:
+// "http://host:puerto/api/stations/1/observations" -> "http://host:puerto"
+String obtenerBaseUrlAPI() {
+  String base = apiEndpoint;
+  int idx = base.indexOf("/api/");
+  if (idx > 0) base = base.substring(0, idx);
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  return base;
+}
+
+// La API key de la estacion es su direccion MAC.
+// Devuelve true solo si el servidor la confirma (HTTP 200).
+// Enciende LED OK si es valida, LED ERROR si no. El resultado sale por Serial y Bluetooth (logs).
+bool verificarApiKey() {
+  logInfo(F("--- Verificacion de API key ---"));
+
+  int stationNumber = serN.toInt();
+  if (stationNumber < 1) {
+    logError("[API KEY] Numero de estacion invalido: " + serN);
+    setEstadoLEDs(false, false, true);
+    return false;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    logError(F("[API KEY] Sin conexion WiFi, no se puede verificar"));
+    return false;
+  }
+
+  String mac = WiFi.macAddress();
+  mac.trim();
+  if (mac.length() == 0 || mac == "00:00:00:00:00:00") {
+    logError(F("[API KEY] No se pudo obtener una direccion MAC valida"));
+    setEstadoLEDs(false, false, true);
+    return false;
+  }
+
+  String endpoint = obtenerBaseUrlAPI() + "/api/stations/verify-api-key";
+
+  String jsonBody = "{";
+  jsonBody += "\"station_number\":" + String(stationNumber);
+  jsonBody += ",\"api_key\":\"" + mac + "\"";
+  jsonBody += "}";
+
+  logInfo("[API KEY] Estacion: " + String(stationNumber) + " | MAC (API key): " + mac);
+  logDebug("[API KEY] Endpoint: " + endpoint);
+  logDebug("[API KEY] Payload: " + jsonBody);
+
+  WiFiClientSecure secureClient;
+  HTTPClient http;
+  http.setTimeout(HTTP_VERIFY_TIMEOUT_MS);
+
+  bool iniciado = false;
+  if (endpoint.startsWith("https://")) {
+    secureClient.setInsecure();
+    iniciado = http.begin(secureClient, endpoint);
+  } else {
+    iniciado = http.begin(endpoint);
+  }
+
+  if (!iniciado) {
+    logError(F("[API KEY] No se pudo inicializar HTTPClient"));
+    setEstadoLEDs(false, false, true);
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  setEstadoLEDs(false, true, false);  // LED Indef mientras se consulta
+
+  int httpCode = http.POST(jsonBody);
+  String respuesta = (httpCode > 0) ? http.getString() : "";
+  String errorTxt = (httpCode > 0) ? "" : http.errorToString(httpCode);
+  http.end();
+
+  logInfo("[API KEY] Codigo HTTP: " + String(httpCode));
+  if (respuesta.length() > 0) {
+    if (respuesta.length() > 200) respuesta = respuesta.substring(0, 200);
+    logInfo("[API KEY] Respuesta del servidor: " + respuesta);
+  }
+
+  if (httpCode == 200) {
+    logInfo(F("[API KEY] OK: API key verificada correctamente para esta estacion"));
+    setEstadoLEDs(true, false, false);
+    return true;
+  }
+
+  if (httpCode == 403) {
+    logError(F("[API KEY] API key invalida o no registrada para esta estacion"));
+  } else if (httpCode == 404) {
+    logError(F("[API KEY] La estacion no existe en el servidor"));
+  } else if (httpCode > 0) {
+    logError("[API KEY] Respuesta inesperada del servidor (HTTP " + String(httpCode) + ")");
+  } else {
+    logError("[API KEY] Fallo en la peticion HTTP: " + errorTxt);
+  }
+  setEstadoLEDs(false, false, true);
   return false;
 }
 
@@ -1072,6 +1199,9 @@ void bluetoothT(void *p) {
       } else if (incoming == "mac") {
         BT.print("Direccion MAC del diaspositivo (Para API key):");
         BT.println(WiFi.macAddress());
+      } else if (incoming == "verificar") {
+        logInfo(F("Verificacion de API key solicitada por Bluetooth..."));
+        verificarApiSolicitado = true;  // la ejecuta el loop() (la tarea BT tiene poco stack para HTTP)
       } else if (incoming == "version") {
         BT.println("Revisando actualizacion... el Bluetooth se reiniciara, reconecta en unos segundos");
         otaManualSolicitada = true;  // lo ejecuta el loop()
